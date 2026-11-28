@@ -1,0 +1,166 @@
+# CD: on every push to main (that is, every merged pull request), test the commit with the whole CI
+# workflow, then publish both images and deploy them to Azure (A2 §5 and §7). Nothing is deployed unless
+# CI passed on this same commit, because the jobs below need the ci job.
+#
+# Jobs, in order:
+#   ci       the whole CI workflow (.github/workflows/ci.yml), called with workflow_call
+#   publish  builds each service's image and pushes it to GHCR, tagged with the commit SHA
+#   deploy   signs in to Azure as the managed identity liglesias-ieu2024-github (OIDC, no stored password),
+#            refreshes the Container Apps secrets from the GitHub secrets, points each Container App at the
+#            new image, waits until both /health answer 200 with this commit as their version, and only
+#            then writes ui/config.js and uploads the UI to the storage static website
+#
+# Secrets used, all set in GitHub (Settings > Secrets and variables > Actions), never in this file:
+#   AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID   the identity and where it signs in
+#   PERSONNEL_DB_PASSWORD, SALES_DB_PASSWORD                   each service's database user
+#   TOKEN_SECRET                                               signs and checks the login tokens
+# Variables (not secret): PREFIX, RESOURCE_GROUP, UI_STORAGE.
+name: CD
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cd-main
+  cancel-in-progress: false       # never stop a deployment halfway; a newer push waits its turn
+
+env:
+  REGISTRY: ghcr.io/liglesias1
+  PREFIX: ${{ vars.PREFIX }}
+  RESOURCE_GROUP: ${{ vars.RESOURCE_GROUP }}
+  UI_STORAGE: ${{ vars.UI_STORAGE }}
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write             # push to ghcr.io with the workflow's own token
+    strategy:
+      matrix:
+        service: [personnel, sales]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push the ${{ matrix.service }} image, tagged with the commit SHA
+        uses: docker/build-push-action@v7
+        with:
+          context: services/${{ matrix.service }}
+          push: true
+          provenance: false       # a plain image manifest, which Container Apps can pull
+          build-args: GIT_SHA=${{ github.sha }}
+          tags: ${{ env.REGISTRY }}/manageeat-${{ matrix.service }}:${{ github.sha }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+  deploy:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write             # lets azure/login ask GitHub for the OIDC token Azure trusts
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Sign in to Azure as the managed identity (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Install the Container Apps extension of the Azure CLI
+        run: az extension add --name containerapp --upgrade --only-show-errors
+
+      - name: Read the addresses of the two services and of the UI
+        run: |
+          personnel_fqdn="$(az containerapp show -g "$RESOURCE_GROUP" -n "$PREFIX-personnel" --query properties.configuration.ingress.fqdn -o tsv)"
+          sales_fqdn="$(az containerapp show -g "$RESOURCE_GROUP" -n "$PREFIX-sales" --query properties.configuration.ingress.fqdn -o tsv)"
+          ui_origin="$(az storage account show -g "$RESOURCE_GROUP" -n "$UI_STORAGE" --query primaryEndpoints.web -o tsv)"
+          {
+            echo "PERSONNEL_URL=https://${personnel_fqdn}"
+            echo "SALES_URL=https://${sales_fqdn}"
+            echo "UI_ORIGIN=${ui_origin%/}"
+          } >> "$GITHUB_ENV"
+
+      - name: Refresh the Container Apps secrets from the GitHub secrets
+        env:
+          PERSONNEL_DB_PASSWORD: ${{ secrets.PERSONNEL_DB_PASSWORD }}
+          SALES_DB_PASSWORD: ${{ secrets.SALES_DB_PASSWORD }}
+          TOKEN_SECRET: ${{ secrets.TOKEN_SECRET }}
+        run: |
+          sql_host="$PREFIX-sql.database.windows.net"
+          az containerapp secret set -g "$RESOURCE_GROUP" -n "$PREFIX-personnel" --only-show-errors --output none \
+            --secrets "database-url=mssql://personnel_app:${PERSONNEL_DB_PASSWORD}@${sql_host}:1433/$PREFIX-personnel-db" \
+                      "token-secret=${TOKEN_SECRET}"
+          az containerapp secret set -g "$RESOURCE_GROUP" -n "$PREFIX-sales" --only-show-errors --output none \
+            --secrets "database-url=mssql://sales_app:${SALES_DB_PASSWORD}@${sql_host}:1433/$PREFIX-sales-db" \
+                      "token-secret=${TOKEN_SECRET}"
+
+      - name: Point each Container App at the image of this commit
+        run: |
+          az containerapp update -g "$RESOURCE_GROUP" -n "$PREFIX-personnel" --only-show-errors --output none \
+            --image "$REGISTRY/manageeat-personnel:$GITHUB_SHA" \
+            --set-env-vars "DATABASE_URL=secretref:database-url" "TOKEN_SECRET=secretref:token-secret" \
+                           "SALES_URL=$SALES_URL" "CORS_ORIGINS=$UI_ORIGIN" "GIT_SHA=$GITHUB_SHA"
+          az containerapp update -g "$RESOURCE_GROUP" -n "$PREFIX-sales" --only-show-errors --output none \
+            --image "$REGISTRY/manageeat-sales:$GITHUB_SHA" \
+            --set-env-vars "DATABASE_URL=secretref:database-url" "TOKEN_SECRET=secretref:token-secret" \
+                           "PERSONNEL_URL=$PERSONNEL_URL" "CORS_ORIGINS=$UI_ORIGIN" "GIT_SHA=$GITHUB_SHA"
+
+      - name: Wait until both services answer /health with 200 and this commit (up to 10 minutes)
+        run: |
+          # A cold start can take several minutes: the container starts, the paused database resumes
+          # (about a minute) and the migrations run. Checking the version makes sure the answer comes
+          # from the new revision and not from the previous one.
+          for service in personnel sales; do
+            url_var="$(echo "$service" | tr a-z A-Z)_URL"
+            url="${!url_var}/health"
+            for attempt in $(seq 1 40); do
+              body="$(curl -s --max-time 60 -w '\n%{http_code}' "$url" || true)"
+              code="$(echo "$body" | tail -n1)"
+              version="$(echo "$body" | head -n -1 | jq -r '.version // empty' 2>/dev/null || true)"
+              echo "$service attempt $attempt: HTTP $code, version ${version:-?}"
+              if [ "$code" = "200" ] && [ "$version" = "$GITHUB_SHA" ]; then
+                echo "$service is healthy on $GITHUB_SHA"
+                continue 2
+              fi
+              sleep 15
+            done
+            echo "::error::$service did not answer /health with 200 on $GITHUB_SHA within 10 minutes"
+            az containerapp logs show -g "$RESOURCE_GROUP" -n "$PREFIX-$service" --tail 100 --type console || true
+            exit 1
+          done
+
+      - name: Write ui/config.js with the services' addresses
+        run: |
+          cat > ui/config.js <<EOF
+          // Written by the CD workflow on deploy ($GITHUB_SHA): where the two services are on Azure.
+          window.MANAGEEAT_CONFIG = {
+            PERSONNEL_URL: "$PERSONNEL_URL",
+            SALES_URL: "$SALES_URL",
+          };
+          EOF
+          cat ui/config.js
+
+      - name: Upload the UI to the storage static website ($web)
+        run: |
+          # The identity is Contributor on the resource group, which lets the CLI read the account key
+          # (--auth-mode key); no-cache makes browsers ask again, so a new config.js is picked up at once.
+          az storage blob upload-batch --account-name "$UI_STORAGE" --auth-mode key --only-show-errors \
+            --destination '$web' --source ui --overwrite --content-cache-control "no-cache" --output none
+          echo "UI deployed to $UI_ORIGIN"

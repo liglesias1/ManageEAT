@@ -125,7 +125,13 @@ python -m pytest tests/system -v
 
 `.github/workflows/ci.yml` runs on every push to a branch other than `main` and on every pull request: ruff, each service's unit tests with the 70% gate, the system description checks, a build of both images, and the integration tests against the Compose stack. CI never connects to Azure: every database it uses is a SQL Server container with a random password generated in the job. Changes reach `main` only through pull requests whose checks pass.
 
-The Azure resources below exist and are configured. The CD workflow that will deploy every merge to `main` (`cd.yml`) is added in the next pull request; until then both Container Apps run Microsoft's placeholder image.
+`.github/workflows/cd.yml` runs on every push to `main`, that is, on every merged pull request, in three jobs that each start only if the previous one passed:
+
+1. **ci** calls the whole CI workflow on the same commit, so nothing is deployed unless it passes.
+2. **publish** builds both images and pushes them to GitHub Container Registry as `ghcr.io/liglesias1/manageeat-<service>:<commit SHA>`, built with `provenance: false` so Container Apps can pull them. The packages are public, so Azure pulls them without registry credentials.
+3. **deploy** signs in to Azure as the managed identity `liglesias-ieu2024-github` through OpenID Connect (no Azure password is stored), writes the Container Apps secrets again from the GitHub secrets, points each Container App at the new image with all its environment variables, and waits up to 10 minutes until both `/health` answer `200` with this commit as their `version`. A cold start includes resuming a paused database, so the wait is long. Only then does it write `ui/config.js` with the two services' URLs and upload `ui/` to the `$web` container. If a service never becomes healthy, the run fails with the container's last log lines and the UI is left as it was.
+
+The GitHub secrets are the source of truth for every secret: to rotate a password, change it in the database and in GitHub, then re-run the CD workflow.
 
 ## Azure deployment
 
@@ -372,7 +378,7 @@ tests/integration/       tests across the seam, against the running Compose stac
 tests/system/            system.yaml and the OpenAPI documents checked against the code
 docker-compose.yml       the whole system locally
 system.yaml              system description, validated against system.schema.json
-.github/workflows/       CI (and CD from the next pull request)
+.github/workflows/       ci.yml (every push and pull request) and cd.yml (every merge to main)
 ```
 
 ## Documentation
