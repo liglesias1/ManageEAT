@@ -1,88 +1,381 @@
 # ManageEAT
 
-Management dashboard for restaurant managers. It analyses the data that the restaurant's existing systems already record (orders taken on the waiters' devices and staff clock-ins), but rarely process and turns it into actionable data that can guide managers to take decisions in two areas:
+Management dashboard for restaurant managers. It analyses the data that a restaurant's existing systems already record (orders taken on the waiters' devices and staff clock-ins) but rarely process, and turns it into figures that guide decisions in two areas:
 
-- **Sales**: menu and recipes (cost, markup and food cost of every dish), menu engineering (stars, plowhorses, puzzles, dogs), inventory and reorder alerts, suppliers and deliveries, profit and loss.
-- **Personnel**: customer demand per day and hour, recommended vs. actual staff per role, hours worked and payroll.
+- **Sales**: menu and recipes (cost, markup and food cost of every dish), menu engineering (stars, plowhorses, puzzles, dogs), inventory and reorder alerts, suppliers and deliveries, fixed expenses, profit and loss.
+- **Personnel**: restaurant accounts and their managers, roles, employees and clock-ins, customer demand per day and hour, recommended vs. actual staff per role, hours worked and payroll.
 
-Collecting orders and clock-ins is out of scope. On first startup the app generates one month of reproducible demo data (September 2026) that simulates both systems.
+Collecting orders and clock-ins is out of scope. On first startup each service loads one month of reproducible demo data (September 2026) into the demo restaurant.
 
-## Run locally
+**Live:** https://liglesiasieu2024ui.z1.web.core.windows.net. Log in with the demo account `demo@manageeat.com` / `demo1234`, or register a new restaurant. The first request after a quiet period can take up to a minute while Azure starts the containers and resumes the databases; the UI shows a "starting up" notice and retries.
 
-Requires Python 3.9 or higher.
+## Architecture
+
+Assignment 1 built a modular monolith. Assignment 2 split it along the seam of ADR-2 into two services, each with its own container and its own database, and a static UI that calls both from the browser.
+
+```
+            browser: static UI (ui/)
+             |                    |
+             v                    v
+   personnel service  <------>  sales service
+   (FastAPI, :8000)     HTTP    (FastAPI, :8000)
+             |                    |
+             v                    v
+   personnel database        sales database
+```
+
+| Part | Owns | Calls the other service |
+|---|---|---|
+| `services/personnel` | restaurants and managers (login, tokens), roles, employees, clock-ins, payroll, schedule | `GET /sales/covers` for the diners per hour behind the schedule |
+| `services/sales` | menu, recipes, ingredients, suppliers, deliveries, stock, fixed expenses, orders, profit and loss | `GET /personnel/labor-cost` for the wage cost in profit and loss |
+| `ui/` | static HTML, CSS and JavaScript; `config.js` holds the two services' URLs | both services, from the browser |
+
+- **Login:** personnel signs short-lived tokens with `TOKEN_SECRET`; sales checks them with the same secret, so it never calls personnel to authenticate a request (ADR-6).
+- **Partial failure:** every call across the seam has a 5 s timeout. When the other service is down, the caller answers with the last figures it received and their date (`"source": "snapshot"`), or marks them unavailable (`"source": "unavailable"`); its own domain keeps working (ADR-6).
+- **Health:** `GET /health` on each service writes to and reads from its own database and returns `200 {"status": "ok", "db": "ok", "version": "<git sha>"}`, or `503`. It does not depend on the other service.
+- **Logs:** one line per request on stdout with method, path, status and duration.
+- **Migrations:** numbered T-SQL files in `services/<name>/migrations/`, applied in order on startup and recorded in `schema_migrations`, so each runs exactly once (ADR-7).
+
+The machine-readable description is `system.yaml` (validated against `system.schema.json`) and one `openapi.yaml` per service.
+
+## Run locally with Docker Compose
+
+Requires Docker Desktop. On Apple Silicon, enable "Use Rosetta for x86_64/amd64 emulation" in Docker Desktop, because SQL Server only ships an Intel image.
 
 ```bash
 git clone https://github.com/liglesias1/ManageEAT.git
 cd ManageEAT
+cp .env.example .env
+```
+
+Fill in the four values in `.env` (it is in `.gitignore` and must never be committed), then:
+
+```bash
+docker compose up --build
+```
+
+| What | URL |
+|---|---|
+| UI | http://localhost:8080 |
+| personnel service, API docs | http://localhost:8001/docs |
+| sales service, API docs | http://localhost:8002/docs |
+| health | http://localhost:8001/health, http://localhost:8002/health |
+
+Compose starts SQL Server, runs `db/init.sql` once (one database and one login per service, idempotent), then the two services and an nginx container that serves `ui/` as it is. The data survives `docker compose down`; `docker compose down -v` deletes it.
+
+To see partial failure, stop one service and reload the UI: `docker compose stop sales`, then `docker compose start sales`.
+
+## Run a single service
+
+With Compose, start one service and the database it needs:
+
+```bash
+docker compose up --build personnel
+```
+
+Without Docker for the service itself (Python 3.9 or higher; the images use 3.12), start only the database with `docker compose up -d sqlserver db-init`, then:
+
+```bash
+cd services/personnel
 python -m venv venv
-source venv/bin/activate        # Windows: venv\Scripts\activate
-pip install -r requirements.txt
+source venv/bin/activate
+pip install -r requirements.txt -c constraints.txt
+export DATABASE_URL="mssql://personnel_app:<PERSONNEL_DB_PASSWORD from .env>@localhost:1433/personnel"
+export TOKEN_SECRET="<TOKEN_SECRET from .env>"
 python app.py
 ```
 
-Open http://localhost:8000. No setup is needed: the database and the demo data are created on startup.
-
-| Page | URL |
-|---|---|
-| Overview: key figures and alerts | `/` |
-| Menu & recipes: add and edit dishes | `/sales/dishes` |
-| Menu performance | `/sales/menu` |
-| Inventory: stock, ingredients and suppliers | `/sales/inventory` |
-| Profit & loss: fixed expenses | `/sales/profit-loss` |
-| Staff & schedule | `/personnel/schedule` |
-| Payroll | `/personnel/payroll` |
-| Health check | `/health` |
-| API documentation | `/docs` |
-
-## Configuration
-
-All settings come from environment variables. None are required.
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `PORT` | `8000` | Port the server listens on (always bound to `0.0.0.0`) |
-| `DATA_DIR` | `./data` | Folder where the SQLite database is written |
-| `SEED_DEMO_DATA` | `true` | Fill an empty database with demo data on startup |
-
-The database is always stored at `$DATA_DIR/manageeat.db`. Delete it at any time to start again from the demo data.
+The service listens on `PORT` (default 8000). Sales is the same from `services/sales`, with `sales_app` and the `sales` database. Every variable each service reads, with its default, is listed in `system.yaml`. `DATABASE_URL` and `TOKEN_SECRET` have no default: the service refuses to start without them.
 
 ## Tests and coverage
 
-The core business logic of both domains lives in `domains/sales/services.py` and `domains/personnel/services.py` (calculations only, no SQL or routing). The unit tests alone cover all of it:
+**Unit tests, per service**, against a throwaway database on the local SQL Server (`docker compose up -d sqlserver`; the tests read `MSSQL_SA_PASSWORD` from `.env`, or take an administrator URL from `TEST_SQLSERVER_URL`):
 
 ```bash
-pytest tests/sales/test_menu_engineering.py tests/sales/test_inventory.py tests/sales/test_profit_loss.py tests/sales/test_dishes.py tests/personnel/test_schedule.py tests/personnel/test_payroll.py --cov=domains.sales.services --cov=domains.personnel.services --cov-report=term-missing
+cd services/personnel
+pip install -r requirements-dev.txt -c constraints.txt
+python -m pytest --cov=domain --cov=accounts --cov-report=term-missing --cov-fail-under=70
 ```
-
-Result: **62 passed, 100% coverage of the business logic** (186 statements).
-
-The full suite also tests the SQL, the pages and forms, and the boundary between the domains:
 
 ```bash
-pytest --cov=domains --cov=overview --cov-report=term-missing
+cd services/sales
+pip install -r requirements-dev.txt -c constraints.txt
+python -m pytest --cov=domain --cov=auth --cov-report=term-missing --cov-fail-under=70
 ```
 
-Result: **120 passed, 100% coverage** of `domains/` and `overview.py`. Every test uses its own throw-away database, so the tests never touch `data/`. The testing approach is explained in ADR-4.
+Coverage is measured on each service's core logic (its `domain` package, plus `accounts` in personnel and `auth` in sales), and CI fails below 70%.
+
+**Integration tests across the seam**, against the running Compose stack, from the repository root. With `CAN_STOP_SERVICES=1` they also stop each service in turn and check what the other one answers:
+
+```bash
+pip install -r tests/integration/requirements.txt
+PERSONNEL_URL=http://localhost:8001 SALES_URL=http://localhost:8002 CAN_STOP_SERVICES=1 python -m pytest tests/integration -v
+```
+
+**System description tests**: `system.yaml` against the schema, each `openapi.yaml` against the OpenAPI specification, and both against the code:
+
+```bash
+pip install -r tests/system/requirements.txt
+pipx run --spec check-jsonschema==0.39.0 check-jsonschema --schemafile system.schema.json system.yaml
+openapi-spec-validator services/personnel/openapi.yaml services/sales/openapi.yaml
+python -m pytest tests/system -v
+```
+
+## CI/CD
+
+`.github/workflows/ci.yml` runs on every push to a branch other than `main` and on every pull request: ruff, each service's unit tests with the 70% gate, the system description checks, a build of both images, and the integration tests against the Compose stack. CI never connects to Azure: every database it uses is a SQL Server container with a random password generated in the job. Changes reach `main` only through pull requests whose checks pass.
+
+The Azure resources below exist and are configured. The CD workflow that will deploy every merge to `main` (`cd.yml`) is added in the next pull request; until then both Container Apps run Microsoft's placeholder image.
+
+## Azure deployment
+
+The system runs in my Azure for Students subscription, in the resource group `rg-liglesias-ieu2024`. The resources were created once by hand with the Azure CLI (26 and 28 November 2026); after that, only the pipeline changes anything.
+
+| Resource | Name | Region |
+|---|---|---|
+| Storage account, static website (the UI) | `liglesiasieu2024ui` | germanywestcentral |
+| Container Apps environment | `liglesias-ieu2024-env` | germanywestcentral |
+| Log Analytics workspace (created with the environment, keeps the containers' logs) | `workspace-rgliglesiasieu20249IfX` | germanywestcentral |
+| Container App | `liglesias-ieu2024-personnel` | germanywestcentral |
+| Container App | `liglesias-ieu2024-sales` | germanywestcentral |
+| User-assigned managed identity for the pipeline | `liglesias-ieu2024-github` | germanywestcentral |
+| SQL logical server | `liglesias-ieu2024-sql` | denmarkeast |
+| Serverless SQL database | `liglesias-ieu2024-personnel-db` | denmarkeast |
+| Serverless SQL database | `liglesias-ieu2024-sales-db` | denmarkeast |
+
+| Live | URL |
+|---|---|
+| UI (public URL of the system) | https://liglesiasieu2024ui.z1.web.core.windows.net |
+| personnel service | https://liglesias-ieu2024-personnel.icybeach-3a2a3488.germanywestcentral.azurecontainerapps.io |
+| sales service | https://liglesias-ieu2024-sales.icybeach-3a2a3488.germanywestcentral.azurecontainerapps.io |
+
+### Region and database decisions
+
+The setup guide asks for one region from the subscription's list for everything, and for both databases on Azure SQL's free offer. Neither was possible in this subscription. Every alternative was tried before deviating, and each decision below comes from the error Azure returned.
+
+**1. The subscription allows five regions.** From the policy "Allowed resource deployment regions":
+
+```
+$ az policy assignment list --query "[?displayName=='Allowed resource deployment regions'].parameters" -o json
+"listOfAllowedLocations": { "value": [ "denmarkeast", "belgiumcentral", "germanywestcentral", "switzerlandnorth", "spaincentral" ] }
+```
+
+`germanywestcentral` was chosen for everything, as the most established region on the list, with Container Apps available.
+
+**2. SQL servers are restricted in germanywestcentral and switzerlandnorth.** Creating the server there failed:
+
+```
+(RegionDoesNotAllowProvisioning) Location 'Germany West Central' is not accepting creation of new Windows Azure SQL Database servers at this time.
+(RegionDoesNotAllowProvisioning) Location 'Switzerland North' is not accepting creation of new Windows Azure SQL Database servers at this time.
+```
+
+Instead of trying the remaining regions blindly, I asked the SQL resource provider which regions accept new servers for this subscription:
+
+```
+$ az rest --method get --url "https://management.azure.com/subscriptions/$SUB_ID/providers/Microsoft.Sql/locations/$loc/capabilities?api-version=2021-11-01" --query "[status, reason]" -o tsv
+belgiumcentral: Available None
+denmarkeast: Available None
+spaincentral: Available None
+germanywestcentral: Visible Provisioning is restricted in this region. Please choose a different region. ...
+switzerlandnorth: Visible Provisioning is restricted in this region. Please choose a different region. ...
+```
+
+**3. A failed create blocks the server name.** After a failed create, the next attempt in another region failed although no server existed:
+
+```
+(InvalidResourceLocation) The resource 'liglesias-ieu2024-sql' already exists in location 'switzerlandnorth' in resource group 'rg-liglesias-ieu2024'. A resource with the same name cannot be created in location 'belgiumcentral'.
+$ az resource show --ids ".../resourceGroups/rg-liglesias-ieu2024/providers/Microsoft.Sql/servers/liglesias-ieu2024-sql"
+(ResourceNotFound) The Resource 'Microsoft.Sql/servers/liglesias-ieu2024-sql' under resource group 'rg-liglesias-ieu2024' was not found.
+```
+
+Retrying once a minute for ten minutes, and `az sql server delete`, did not release it. Deleting and recreating the resource group did, and kept the name the contract requires (`<prefix>-sql`) instead of renaming the server. At that point the group only held the empty UI storage account and the Container Apps environment, which were recreated afterwards with the same names.
+
+**4. The free offer is not available in any region left.** On a server in belgiumcentral, and then on one in denmarkeast, the free-offer database was refused:
+
+```
+$ az sql db create ... --edition GeneralPurpose --compute-model Serverless --family Gen5 --min-capacity 0.5 --capacity 1 --backup-storage-redundancy Local --use-free-limit true --free-limit-exhaustion-behavior AutoPause
+(ProvisioningDisabled) Provisioning of free limit database is not supported for provided service level objective or region
+```
+
+According to the setup guide, spaincentral, the last region on the list, does not have the free offer either.
+
+**5. Decision: serverless databases paid from the student credit, in denmarkeast.** Both databases keep every setting the assignment asks for (General Purpose, serverless, Gen5, 0.5 to 1 vCore, locally redundant backups) without the free offer, as the setup guide does for the group project:
+
+| Setting | Free offer (guide) | Used here | Why |
+|---|---|---|---|
+| Auto-pause | fixed at 60 min | 60 min | 15 min was refused: `The service level objective 'SQLDB_GP_S_Gen5_1' does not support auto pause delay value '15'` |
+| Maximum size | fixed at 32 GB | 2 GB | Storage is billed on the size configured; the demo data needs far less |
+| Cost | free | per use, from the student credit | Compute is billed per second only while the database is resumed; while paused, only the 2 GB of storage is billed |
+
+They are still pay-per-use resources (A2 §7.6), and when the credit runs out the subscription stops instead of charging. ADR-8 records this decision.
+
+**6. The SQL server is in a different region from the rest.** The setup guide allows it ("the server can be in a different region from the rest"). Both regions are in the EU, and the extra latency between Frankfurt and Copenhagen is a few milliseconds per query, small next to a cold start.
+
+### Initial Azure setup
+
+Run once, in **bash** (in zsh, `"repo:$GH_REPO:ref:…"` silently loses characters because zsh reads `:r` as a modifier). Requires the Azure CLI, the GitHub CLI (`gh auth login`) and Docker (for `sqlcmd`). On a Mac: `brew install azure-cli gh`.
+
+No password appears here or in any file of the repository. They are generated locally with `openssl`, kept in shell variables and in the macOS Keychain, and stored as GitHub Actions secrets.
+
+**1. Subscription and names**
+
+```bash
+az login
+az account list --all --refresh -o table
+az account set --subscription "<Azure for Students subscription ID>"
+az policy assignment list --query "[?displayName=='Allowed resource deployment regions'].parameters" -o json
+
+PREFIX=liglesias-ieu2024
+RG=rg-liglesias-ieu2024
+LOCATION=germanywestcentral
+SQL_LOCATION=denmarkeast
+UI_STORAGE=liglesiasieu2024ui
+SQL_SERVER="$PREFIX-sql"
+SQL_HOST="$SQL_SERVER.database.windows.net"
+GH_REPO=liglesias1/ManageEAT
+SUB_ID="$(az account show --query id -o tsv)"
+TENANT_ID="$(az account show --query tenantId -o tsv)"
+```
+
+**2. Providers and resource group**
+
+```bash
+for p in Microsoft.App Microsoft.OperationalInsights Microsoft.Sql Microsoft.Storage Microsoft.ManagedIdentity; do az provider register --namespace "$p" --wait; done
+az group create --name "$RG" --location "$LOCATION"
+```
+
+**3. Passwords, generated locally and kept in the Keychain**
+
+```bash
+ADMIN_PASS="$(openssl rand -base64 48 | tr -dc 'A-Za-z0-9' | cut -c1-32)Q7z"
+PERSONNEL_DB_PASS="$(openssl rand -base64 48 | tr -dc 'A-Za-z0-9' | cut -c1-32)Q7z"
+SALES_DB_PASS="$(openssl rand -base64 48 | tr -dc 'A-Za-z0-9' | cut -c1-32)Q7z"
+TOKEN_SECRET="$(openssl rand -base64 64 | tr -dc 'A-Za-z0-9' | cut -c1-64)"
+security add-generic-password -U -a sqladmin -s "$PREFIX-sql-admin" -w "$ADMIN_PASS"
+security add-generic-password -U -a personnel_app -s "$PREFIX-personnel-db" -w "$PERSONNEL_DB_PASS"
+security add-generic-password -U -a sales_app -s "$PREFIX-sales-db" -w "$SALES_DB_PASS"
+security add-generic-password -U -a token -s "$PREFIX-token-secret" -w "$TOKEN_SECRET"
+```
+
+They are letters and digits only, so they need no escaping inside `DATABASE_URL`; the `Q7z` suffix guarantees the upper case, lower case and digit that Azure SQL requires.
+
+**4. SQL server and the two serverless databases**
+
+```bash
+az sql server create --name "$SQL_SERVER" --resource-group "$RG" --location "$SQL_LOCATION" --admin-user sqladmin --admin-password "$ADMIN_PASS" --minimal-tls-version 1.2
+az sql server firewall-rule create --resource-group "$RG" --server "$SQL_SERVER" --name AllowAllAzureServices --start-ip-address 0.0.0.0 --end-ip-address 0.0.0.0
+az sql db create --resource-group "$RG" --server "$SQL_SERVER" --name "$PREFIX-personnel-db" --edition GeneralPurpose --compute-model Serverless --family Gen5 --min-capacity 0.5 --capacity 1 --backup-storage-redundancy Local --auto-pause-delay 60 --max-size 2GB
+az sql db create --resource-group "$RG" --server "$SQL_SERVER" --name "$PREFIX-sales-db" --edition GeneralPurpose --compute-model Serverless --family Gen5 --min-capacity 0.5 --capacity 1 --backup-storage-redundancy Local --auto-pause-delay 60 --max-size 2GB
+```
+
+**5. One contained user per database**, created with `sqlcmd` from the SQL Server image, with the firewall open to my IP only while it runs. A contained user exists only inside its own database, so it cannot even log in to the other one. `db_ddladmin` lets the service run its migrations.
+
+```bash
+MYIP="$(curl -s https://api.ipify.org)"
+az sql server firewall-rule create --resource-group "$RG" --server "$SQL_SERVER" --name lara-setup --start-ip-address "$MYIP" --end-ip-address "$MYIP"
+SQLCMD_IMG=mcr.microsoft.com/mssql/server:2022-latest
+
+docker run --rm --platform linux/amd64 -e SQLCMDPASSWORD="$ADMIN_PASS" "$SQLCMD_IMG" /opt/mssql-tools18/bin/sqlcmd -S "$SQL_HOST" -d "$PREFIX-personnel-db" -U sqladmin -N -l 60 -Q "IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = 'personnel_app') CREATE USER personnel_app WITH PASSWORD = '$PERSONNEL_DB_PASS'; ALTER ROLE db_ddladmin ADD MEMBER personnel_app; ALTER ROLE db_datareader ADD MEMBER personnel_app; ALTER ROLE db_datawriter ADD MEMBER personnel_app;"
+docker run --rm --platform linux/amd64 -e SQLCMDPASSWORD="$ADMIN_PASS" "$SQLCMD_IMG" /opt/mssql-tools18/bin/sqlcmd -S "$SQL_HOST" -d "$PREFIX-sales-db" -U sqladmin -N -l 60 -Q "IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = 'sales_app') CREATE USER sales_app WITH PASSWORD = '$SALES_DB_PASS'; ALTER ROLE db_ddladmin ADD MEMBER sales_app; ALTER ROLE db_datareader ADD MEMBER sales_app; ALTER ROLE db_datawriter ADD MEMBER sales_app;"
+
+docker run --rm --platform linux/amd64 -e SQLCMDPASSWORD="$SALES_DB_PASS" "$SQLCMD_IMG" /opt/mssql-tools18/bin/sqlcmd -S "$SQL_HOST" -d "$PREFIX-personnel-db" -U sales_app -N -l 60 -Q "SELECT 1;"
+
+az sql server firewall-rule delete --resource-group "$RG" --server "$SQL_SERVER" --name lara-setup
+```
+
+The third command checks the isolation and must fail. It did:
+
+```
+Sqlcmd: Error: Microsoft ODBC Driver 18 for SQL Server : Login failed for user 'sales_app'..
+```
+
+**6. The UI: a Storage static website**
+
+```bash
+az storage account create --name "$UI_STORAGE" --resource-group "$RG" --location "$LOCATION" --kind StorageV2 --sku Standard_LRS --min-tls-version TLS1_2 --allow-blob-public-access false
+az storage blob service-properties update --account-name "$UI_STORAGE" --static-website --index-document index.html
+UI_ORIGIN="$(az storage account show --name "$UI_STORAGE" --resource-group "$RG" --query primaryEndpoints.web -o tsv)"
+UI_ORIGIN="${UI_ORIGIN%/}"
+```
+
+`--allow-blob-public-access false` does not affect the static website, which is always public; it only stops any other container from being made public by mistake. `UI_ORIGIN` is the only origin the services accept (CORS).
+
+**7. Container Apps environment and the two apps**
+
+```bash
+az containerapp env create --name "$PREFIX-env" --resource-group "$RG" --location "$LOCATION" --logs-destination log-analytics
+ENV_DOMAIN="$(az containerapp env show --name "$PREFIX-env" --resource-group "$RG" --query properties.defaultDomain -o tsv)"
+PERSONNEL_URL="https://$PREFIX-personnel.$ENV_DOMAIN"
+SALES_URL="https://$PREFIX-sales.$ENV_DOMAIN"
+PERSONNEL_DB_URL="mssql://personnel_app:$PERSONNEL_DB_PASS@$SQL_HOST:1433/$PREFIX-personnel-db"
+SALES_DB_URL="mssql://sales_app:$SALES_DB_PASS@$SQL_HOST:1433/$PREFIX-sales-db"
+
+az containerapp create --name "$PREFIX-personnel" --resource-group "$RG" --environment "$PREFIX-env" --image mcr.microsoft.com/k8se/quickstart:latest --ingress external --target-port 8000 --min-replicas 0 --max-replicas 1 --cpu 0.25 --memory 0.5Gi --secrets "database-url=$PERSONNEL_DB_URL" "token-secret=$TOKEN_SECRET" --env-vars "DATABASE_URL=secretref:database-url" "TOKEN_SECRET=secretref:token-secret" "SALES_URL=$SALES_URL" "CORS_ORIGINS=$UI_ORIGIN"
+az containerapp create --name "$PREFIX-sales" --resource-group "$RG" --environment "$PREFIX-env" --image mcr.microsoft.com/k8se/quickstart:latest --ingress external --target-port 8000 --min-replicas 0 --max-replicas 1 --cpu 0.25 --memory 0.5Gi --secrets "database-url=$SALES_DB_URL" "token-secret=$TOKEN_SECRET" --env-vars "DATABASE_URL=secretref:database-url" "TOKEN_SECRET=secretref:token-secret" "PERSONNEL_URL=$PERSONNEL_URL" "CORS_ORIGINS=$UI_ORIGIN"
+```
+
+Each app scales between 0 and 1 replicas, so nothing runs while it is idle and migrations at startup never run twice at once. The connection string and the token secret are Container Apps secrets, read through `secretref:`; the other service's URL and the CORS origin are plain variables. The ingress CORS setting is left off, because it rejects the browser's preflight for JSON requests; CORS is handled in each service, from `CORS_ORIGINS`. The placeholder image is replaced by the first deployment.
+
+**8. The pipeline's identity, signed in through OpenID Connect**
+
+```bash
+az identity create --name "$PREFIX-github" --resource-group "$RG" --location "$LOCATION"
+CLIENT_ID="$(az identity show --name "$PREFIX-github" --resource-group "$RG" --query clientId -o tsv)"
+PRINCIPAL_ID="$(az identity show --name "$PREFIX-github" --resource-group "$RG" --query principalId -o tsv)"
+RG_ID="$(az group show --name "$RG" --query id -o tsv)"
+az role assignment create --assignee-object-id "$PRINCIPAL_ID" --assignee-principal-type ServicePrincipal --role Contributor --scope "$RG_ID"
+
+OWNER_ID="$(gh api repos/${GH_REPO} --jq .owner.id)"
+REPO_ID="$(gh api repos/${GH_REPO} --jq .id)"
+az identity federated-credential create --name github-main --identity-name "$PREFIX-github" --resource-group "$RG" --issuer https://token.actions.githubusercontent.com --subject "repo:${GH_REPO}:ref:refs/heads/main" --audiences api://AzureADTokenExchange
+az identity federated-credential create --name github-main-ids --identity-name "$PREFIX-github" --resource-group "$RG" --issuer https://token.actions.githubusercontent.com --subject "repo:liglesias1@${OWNER_ID}/ManageEAT@${REPO_ID}:ref:refs/heads/main" --audiences api://AzureADTokenExchange
+```
+
+IE accounts cannot create service principals, so the pipeline signs in as a user-assigned managed identity with Contributor on this resource group only. Azure issues it a token only for runs on `main` of this repository; both subject formats are registered because GitHub may send either. No Azure password is stored anywhere.
+
+**9. GitHub Actions secrets and variables**
+
+```bash
+printf '%s' "$CLIENT_ID" | gh secret set AZURE_CLIENT_ID --repo "$GH_REPO"
+printf '%s' "$TENANT_ID" | gh secret set AZURE_TENANT_ID --repo "$GH_REPO"
+printf '%s' "$SUB_ID" | gh secret set AZURE_SUBSCRIPTION_ID --repo "$GH_REPO"
+printf '%s' "$PERSONNEL_DB_PASS" | gh secret set PERSONNEL_DB_PASSWORD --repo "$GH_REPO"
+printf '%s' "$SALES_DB_PASS" | gh secret set SALES_DB_PASSWORD --repo "$GH_REPO"
+printf '%s' "$TOKEN_SECRET" | gh secret set TOKEN_SECRET --repo "$GH_REPO"
+gh variable set PREFIX --repo "$GH_REPO" --body "$PREFIX"
+gh variable set RESOURCE_GROUP --repo "$GH_REPO" --body "$RG"
+gh variable set UI_STORAGE --repo "$GH_REPO" --body "$UI_STORAGE"
+```
+
+The values go to `gh` through standard input, so they never appear in a command line or in the shell history.
+
+**10. Read access for the professors**
+
+```bash
+az role assignment create --assignee amartini@faculty.ie.edu --role Reader --scope "$RG_ID"
+az role assignment create --assignee bserra@faculty.ie.edu --role Reader --scope "$RG_ID"
+```
 
 ## Project structure
 
 ```
-app.py              entry point: creates the database, loads demo data, starts the server
-config.py           settings read from environment variables
-database.py         SQLite connection and schema creation
-web.py              shared Jinja2 templates
-overview.py         home page: calls the public functions of both domains
-ingestion/          input tables (orders, order_items, clock_ins) and the demo data generator
-domains/sales/      tables, seed, repository (SQL), services (calculations), schemas (validation), routes (pages)
-domains/personnel/  same layers for staff, schedule and payroll
-templates/          HTML pages
-static/             CSS and Chart.js (stored locally, no internet needed)
-tests/              pytest tests for each domain, the overview and the domain boundary
+services/personnel/      personnel service: app.py, config.py, database.py, migrations.py, observability.py
+  accounts/              restaurants, managers, passwords and tokens
+  domain/                roles, employees, clock-ins, demand, schedule and payroll
+  migrations/            numbered T-SQL migrations
+  tests/                 unit tests against a throwaway SQL Server database
+  Dockerfile, requirements.txt, constraints.txt, openapi.yaml
+services/sales/          sales service, same layout (auth.py checks the tokens personnel signs)
+ui/                      static UI: one HTML page per screen, js/, static/, config.js
+db/init.sql              local only: creates both databases and logins (run once by compose)
+tests/integration/       tests across the seam, against the running Compose stack
+tests/system/            system.yaml and the OpenAPI documents checked against the code
+docker-compose.yml       the whole system locally
+system.yaml              system description, validated against system.schema.json
+.github/workflows/       CI (and CD from the next pull request)
 ```
-
-ManageEAT is a modular monolith: one process and one SQLite database, with two domains that only meet at one function. Sales calls `personnel.services.labor_cost()` to get the wage cost for the profit and loss statement (ADR-2), and `tests/test_architecture.py` fails if any other import crosses that boundary.
 
 ## Documentation
 
-- `ADR.md`: the five architecture decisions
-- `AI_USAGE.md`: how AI was used during development
+- `ADR.md`: architecture decisions 1 to 5 (Assignment 1) and 6 onwards (the split, data and migrations, hosting, pipeline)
+- `AI_USAGE.md`: how AI was used, including for the Dockerfiles, the compose file, the workflows and the Azure setup
