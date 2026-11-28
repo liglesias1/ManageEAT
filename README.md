@@ -73,7 +73,7 @@ With Compose, start one service and the database it needs:
 docker compose up --build personnel
 ```
 
-Without Docker for the service itself (Python 3.9 or higher; the images use 3.12), start only the database with `docker compose up -d sqlserver db-init`, then:
+Without Docker for the service itself (Python 3.10 or higher, which Starlette 1.3.1 requires; the images and CI use 3.12), start only the database with `docker compose up -d sqlserver db-init`, then:
 
 ```bash
 cd services/personnel
@@ -123,7 +123,14 @@ python -m pytest tests/system -v
 
 ## CI/CD
 
-`.github/workflows/ci.yml` runs on every push to a branch other than `main` and on every pull request: ruff, each service's unit tests with the 70% gate, the system description checks, a build of both images, and the integration tests against the Compose stack. CI never connects to Azure: every database it uses is a SQL Server container with a random password generated in the job. Changes reach `main` only through pull requests whose checks pass.
+`.github/workflows/ci.yml` runs on every push to a branch other than `main` and on every pull request: ruff, each service's unit tests with the 70% gate, the system description checks, the security checks, a build of both images, and the integration tests against the Compose stack.
+
+The security job runs for each service:
+
+- **SAST** with `bandit` over the service's code (tests excluded). A finding of medium or higher severity and confidence fails the pipeline; low-severity findings are listed in the job summary. The only medium finding, the deliberate bind to `0.0.0.0` inside the container, is marked `# nosec B104` with its reason in `config.py`.
+- **SCA** with `pip-audit` over every pinned dependency in `constraints.txt`, direct and indirect, which is exactly what the image installs. Any known vulnerability fails the pipeline. Its first run found five advisories in `starlette 0.52.1` ([failed run](https://github.com/liglesias1/ManageEAT/actions/runs/46199351629)); upgrading to `starlette 1.3.1` and `fastapi 0.133.1` fixed them ([fixed run](https://github.com/liglesias1/ManageEAT/actions/runs/46199915103)).
+
+CI never connects to Azure: every database it uses is a SQL Server container with a random password generated in the job. Changes reach `main` only through pull requests whose checks pass.
 
 `.github/workflows/cd.yml` runs on every push to `main`, that is, on every merged pull request, in three jobs that each start only if the previous one passed:
 
