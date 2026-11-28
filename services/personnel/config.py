@@ -2,7 +2,10 @@
 import os
 from pathlib import Path
 
-HOST = "0.0.0.0"  # listen on every interface, so the service can be reached from outside its container
+# Listen on every interface, so the service can be reached from outside its container. Bandit flags any
+# bind to 0.0.0.0 (B104); here it is deliberate: inside a container only the container's own network is
+# exposed, and Container Apps and compose decide which port reaches it.
+HOST = "0.0.0.0"  # nosec B104
 PORT = int(os.getenv("PORT", "8000"))
 
 BASE_DIR = Path(__file__).resolve().parent

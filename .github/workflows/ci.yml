@@ -6,6 +6,8 @@
 #   unit-tests   each service's tests against a throwaway SQL Server, failing below 70% coverage of its core logic
 #   system       system.yaml against system.schema.json, both openapi.yaml against the OpenAPI specification,
 #                and tests/system (the files say what the code does)
+#   security     SAST with bandit over each service's code and SCA with pip-audit over every pinned
+#                dependency; a medium-or-worse finding or any known vulnerability fails the pipeline
 #   images       builds both Docker images; a failed build fails the pipeline
 #   integration  the whole compose stack, with the cross-seam tests and each service stopped in turn
 #
@@ -100,6 +102,35 @@ jobs:
         run: openapi-spec-validator services/personnel/openapi.yaml services/sales/openapi.yaml
       - name: Check system.yaml and the OpenAPI documents against the code
         run: python -m pytest tests/system -v
+
+  security:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false            # one service failing still shows the other's result
+      matrix:
+        service: [personnel, sales]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: pip install bandit==1.9.4 pip-audit==2.10.1
+      - name: SAST, bandit, failing on findings of medium or higher severity and confidence
+        run: >-
+          bandit -r services/${{ matrix.service }} -x services/${{ matrix.service }}/tests
+          --severity-level medium --confidence-level medium
+      - name: SCA, pip-audit over every pinned dependency (constraints.txt), failing on any known vulnerability
+        run: >-
+          pip-audit -r services/${{ matrix.service }}/constraints.txt --no-deps --disable-pip
+          --progress-spinner off --desc on
+      - name: Every bandit finding, low severity included, in the job summary
+        if: always()
+        run: |
+          echo "### ${{ matrix.service }}: bandit report (all severities, only medium or higher blocks)" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          bandit -r services/${{ matrix.service }} -x services/${{ matrix.service }}/tests -f txt \
+            >> "$GITHUB_STEP_SUMMARY" 2>&1 || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
 
   images:
     runs-on: ubuntu-latest
