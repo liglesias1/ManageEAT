@@ -137,16 +137,19 @@ def delete_role_without_staff(conn, restaurant_id, role_id):
 # ---------- Employees ----------
 
 def get_employees(conn, restaurant_id):
-    """Every employee with their role and how many clock-ins they have (with clock-ins, they cannot be deleted)."""
+    """Every employee with their role, whether they are active, and how many clock-ins they have.
+
+    Active employees come first. With clock-ins an employee cannot be deleted, only deactivated.
+    """
     rows = conn.execute(
         """
-        SELECT e.id, e.name, e.role_id, r.name AS [role],
+        SELECT e.id, e.name, e.role_id, r.name AS [role], e.active,
                (SELECT COUNT(*) FROM clock_ins c
                  WHERE c.employee_id = e.id AND c.restaurant_id = e.restaurant_id) AS clock_ins
           FROM employees e
           JOIN roles r ON r.id = e.role_id
          WHERE e.restaurant_id = %s
-         ORDER BY e.name
+         ORDER BY e.active DESC, e.name
         """,
         (restaurant_id,),
     ).fetchall()
@@ -155,7 +158,7 @@ def get_employees(conn, restaurant_id):
 
 def get_employee(conn, restaurant_id, employee_id):
     row = conn.execute(
-        "SELECT id, name, role_id FROM employees WHERE id = %s AND restaurant_id = %s",
+        "SELECT id, name, role_id, active FROM employees WHERE id = %s AND restaurant_id = %s",
         (employee_id, restaurant_id),
     ).fetchone()
     return dict(row) if row else None
@@ -174,6 +177,15 @@ def update_employee(conn, restaurant_id, employee_id, name, role_id):
         conn.execute(
             "UPDATE employees SET name = %s, role_id = %s WHERE id = %s AND restaurant_id = %s",
             (name, role_id, employee_id, restaurant_id),
+        )
+
+
+def set_employee_active(conn, restaurant_id, employee_id, active):
+    """Deactivates or reactivates an employee. Their clock-ins stay, so past payroll does not change."""
+    with conn:
+        conn.execute(
+            "UPDATE employees SET active = %s WHERE id = %s AND restaurant_id = %s",
+            (1 if active else 0, employee_id, restaurant_id),
         )
 
 

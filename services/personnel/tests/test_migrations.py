@@ -23,3 +23,12 @@ def test_applying_again_changes_nothing_and_keeps_the_data(conn):
     conn.commit()
     assert apply_migrations(conn) == []                       # the test database already has every migration
     assert conn.execute("SELECT name FROM restaurants").fetchone()["name"] == "Kept"
+
+
+def test_003_made_active_a_required_column_that_defaults_to_active(conn):
+    """003 changes a table that already holds data: NOT NULL with DEFAULT 1 fills every existing row."""
+    column = conn.execute("""
+        SELECT IS_NULLABLE, COLUMN_DEFAULT FROM INFORMATION_SCHEMA.COLUMNS
+         WHERE TABLE_NAME = 'employees' AND COLUMN_NAME = 'active'
+    """).fetchone()
+    assert (column["IS_NULLABLE"], column["COLUMN_DEFAULT"]) == ("NO", "((1))")

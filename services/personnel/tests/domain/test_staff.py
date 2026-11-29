@@ -42,7 +42,8 @@ def new_employee(client, name="Ana Ruiz", role_id=1):
 @pytest.mark.parametrize("method, path", [
     ("GET", "/personnel/roles"), ("POST", "/personnel/roles"), ("PUT", "/personnel/roles/1"),
     ("DELETE", "/personnel/roles/1"), ("GET", "/personnel/employees"), ("POST", "/personnel/employees"),
-    ("PUT", "/personnel/employees/1"), ("DELETE", "/personnel/employees/1"), ("POST", "/personnel/clock-ins"),
+    ("PUT", "/personnel/employees/1"), ("DELETE", "/personnel/employees/1"), ("PUT", "/personnel/employees/1/active"),
+    ("POST", "/personnel/clock-ins"),
 ])
 def test_every_staff_endpoint_needs_a_token(visitor, method, path):
     assert visitor.request(method, path).status_code == 401
@@ -125,6 +126,7 @@ def test_employees_are_listed_with_their_role_and_clock_ins(client):
     assert len(listed) == 16
     assert listed["Lucía Martín"]["role"] == "Waiter"
     assert all(person["clock_ins"] > 0 for person in listed.values())
+    assert all(person["active"] is True for person in listed.values())     # 003 made every existing one active
 
 
 def test_a_new_employee_is_saved_without_clock_ins(client):
@@ -185,6 +187,44 @@ def test_a_manager_cannot_change_another_restaurants_employees(client):
     assert client.put("/personnel/employees/1", json={"name": "X Y", "role_id": 1}, headers=pepe).status_code == 404
     assert client.delete("/personnel/employees/1", headers=pepe).status_code == 404
     assert "Lucía Martín" in employees(client)
+
+
+# ---------- Deactivating someone who left ----------
+
+def test_an_employee_who_left_is_deactivated_and_keeps_their_past_pay(client):
+    pay_before = payroll(client)["Lucía Martín"]["pay"]
+    response = client.put("/personnel/employees/1/active", json={"active": False})
+    assert response.status_code == 200
+    assert response.json() == {"id": 1, "name": "Lucía Martín", "active": False}
+    listed = client.get("/personnel/employees").json()
+    assert (listed[-1]["name"], listed[-1]["active"]) == ("Lucía Martín", False)     # inactive ones go last
+    assert payroll(client)["Lucía Martín"]["pay"] == pay_before                       # her clock-ins stay
+
+
+def test_a_deactivated_employee_gets_no_new_shifts_until_reactivated(client):
+    employee_id = new_employee(client)
+    client.put(f"/personnel/employees/{employee_id}/active", json={"active": False})
+
+    refused = client.post("/personnel/clock-ins", json={"employee_id": employee_id, **SHIFT})
+    assert refused.status_code == 422
+    assert refused.json()["detail"] == "This employee is deactivated: reactivate them before recording a shift"
+    assert employees(client)["Ana Ruiz"]["clock_ins"] == 0
+
+    assert client.put(f"/personnel/employees/{employee_id}/active", json={"active": True}).status_code == 200
+    assert client.post("/personnel/clock-ins", json={"employee_id": employee_id, **SHIFT}).status_code == 201
+
+
+def test_only_employees_of_the_restaurant_can_be_deactivated(client):
+    assert client.put("/personnel/employees/999/active", json={"active": False}).status_code == 404
+    pepe = other_restaurant(client)
+    assert client.put("/personnel/employees/1/active", json={"active": False}, headers=pepe).status_code == 404
+    assert employees(client)["Lucía Martín"]["active"] is True
+
+
+@pytest.mark.parametrize("body", [{}, {"active": "maybe"}, {"active": None}])
+def test_active_must_be_true_or_false(client, body):
+    assert client.put("/personnel/employees/1/active", json=body).status_code == 422
+    assert employees(client)["Lucía Martín"]["active"] is True
 
 
 # ---------- Missed clock-ins ----------

@@ -301,7 +301,7 @@ paths:
       tags:
       - personnel
       summary: List Employees
-      description: Every employee with their role and how many clock-ins they have.
+      description: Every employee with their role, whether they are active, and how many clock-ins they have (active first).
       operationId: list_employees_personnel_employees_get
       responses:
         '200':
@@ -432,6 +432,55 @@ paths:
                 $ref: '#/components/schemas/Problem'
         '409':
           description: The employee has clock-ins
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /personnel/employees/{employee_id}/active:
+    put:
+      tags:
+      - personnel
+      summary: Set Employee Active
+      description: 'Deactivates someone who left (or reactivates them). Their clock-ins and past pay stay as they were;
+
+        while inactive they get no new shifts.'
+      operationId: set_employee_active_personnel_employees__employee_id__active_put
+      security:
+      - HTTPBearer: []
+      parameters:
+      - name: employee_id
+        in: path
+        required: true
+        schema:
+          type: integer
+          title: Employee Id
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmployeeActiveIn'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmployeeActiveOut'
+        '401':
+          description: Missing, invalid or expired token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not found in the manager's restaurant
           content:
             application/json:
               schema:
@@ -669,6 +718,33 @@ components:
       - id
       - name
       title: Created
+    EmployeeActiveIn:
+      properties:
+        active:
+          type: boolean
+          title: Active
+          description: false deactivates the employee (someone who left); true reactivates them
+      type: object
+      required:
+      - active
+      title: EmployeeActiveIn
+    EmployeeActiveOut:
+      properties:
+        id:
+          type: integer
+          title: Id
+        name:
+          type: string
+          title: Name
+        active:
+          type: boolean
+          title: Active
+      type: object
+      required:
+      - id
+      - name
+      - active
+      title: EmployeeActiveOut
     EmployeeIn:
       properties:
         name:
@@ -698,6 +774,10 @@ components:
         role:
           type: string
           title: Role
+        active:
+          type: boolean
+          title: Active
+          description: Inactive employees keep their clock-ins and past pay, but get no new shifts
         clock_ins:
           type: integer
           title: Clock Ins
@@ -708,6 +788,7 @@ components:
       - name
       - role_id
       - role
+      - active
       - clock_ins
       title: EmployeeOut
     HTTPValidationError:

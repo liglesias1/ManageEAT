@@ -71,6 +71,12 @@ def test_a_clock_in_needs_an_employee_of_the_restaurant():
         "Employee: choose one of the employees"
 
 
+def test_a_deactivated_employee_gets_no_new_clock_ins():
+    assert services.clock_in_problem(entry(), {1}, False, TODAY, inactive_ids={1}) == \
+        "This employee is deactivated: reactivate them before recording a shift"
+    assert services.clock_in_problem(entry(), {1}, False, TODAY, inactive_ids={2}) is None
+
+
 def test_a_clock_in_cannot_be_on_a_future_day():
     future = entry(clock_in="2026-11-20T12:00:00", clock_out="2026-11-20T16:00:00")
     assert services.clock_in_problem(future, {1}, False, TODAY) == "A clock-in cannot be on a future day"

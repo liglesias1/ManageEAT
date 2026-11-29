@@ -40,6 +40,10 @@ class EmployeeIn(BaseModel):
         return _strip(value)
 
 
+class EmployeeActiveIn(BaseModel):
+    active: bool = Field(description="false deactivates the employee (someone who left); true reactivates them")
+
+
 class ClockInIn(BaseModel):
     """A shift the clock-in system missed, entered by hand, in the restaurant's local time."""
 
@@ -94,7 +98,14 @@ class EmployeeOut(BaseModel):
     name: str
     role_id: int
     role: str
+    active: bool = Field(description="Inactive employees keep their clock-ins and past pay, but get no new shifts")
     clock_ins: int = Field(description="How many clock-ins they have (they can only be deleted at 0)")
+
+
+class EmployeeActiveOut(BaseModel):
+    id: int
+    name: str
+    active: bool
 
 
 class ClockInOut(BaseModel):
