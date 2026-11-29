@@ -70,6 +70,7 @@ jobs:
   deploy:
     needs: publish
     runs-on: ubuntu-latest
+    timeout-minutes: 25           # a hard stop for the whole job; the /health wait below is 10 minutes at most
     permissions:
       contents: read
       id-token: write             # lets azure/login ask GitHub for the OIDC token Azure trusts
@@ -127,11 +128,18 @@ jobs:
           # A cold start can take several minutes: the container starts, the paused database resumes
           # (about a minute) and the migrations run. Checking the version makes sure the answer comes
           # from the new revision and not from the previous one.
+          # One deadline for both services together: 10 minutes from now. Each attempt waits at most
+          # 15 seconds for an answer, so a service that accepts the connection but never answers cannot
+          # stretch the wait; the last attempt starts before the deadline, so the step ends within about
+          # 10 minutes and 15 seconds.
+          deadline=$(( $(date +%s) + 600 ))
           for service in personnel sales; do
             url_var="$(echo "$service" | tr a-z A-Z)_URL"
             url="${!url_var}/health"
-            for attempt in $(seq 1 40); do
-              body="$(curl -s --max-time 60 -w '\n%{http_code}' "$url" || true)"
+            attempt=0
+            while true; do
+              attempt=$(( attempt + 1 ))
+              body="$(curl -s --max-time 15 -w '\n%{http_code}' "$url" || true)"
               code="$(echo "$body" | tail -n1)"
               version="$(echo "$body" | head -n -1 | jq -r '.version // empty' 2>/dev/null || true)"
               echo "$service attempt $attempt: HTTP $code, version ${version:-?}"
@@ -139,7 +147,10 @@ jobs:
                 echo "$service is healthy on $GITHUB_SHA"
                 continue 2
               fi
-              sleep 15
+              if [ "$(date +%s)" -ge "$deadline" ]; then
+                break
+              fi
+              sleep 10
             done
             echo "::error::$service did not answer /health with 200 on $GITHUB_SHA within 10 minutes"
             az containerapp logs show -g "$RESOURCE_GROUP" -n "$PREFIX-$service" --tail 100 --type console || true
