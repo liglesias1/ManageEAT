@@ -103,7 +103,16 @@ pip install -r requirements-dev.txt -c constraints.txt
 python -m pytest --cov=domain --cov=auth --cov-report=term-missing --cov-fail-under=70
 ```
 
-Coverage is measured on each service's core logic (its `domain` package, plus `accounts` in personnel and `auth` in sales), and CI fails below 70%.
+Coverage is measured on each service's core logic (its `domain` package, plus `accounts` in personnel and `auth` in sales), and CI fails below 70%. Result on the run that deployed migration 003 ([CD #4](https://github.com/liglesias1/ManageEAT/actions/runs/46247085788)):
+
+| Suite | Tests | Coverage of the core logic |
+|---|---|---|
+| personnel unit tests | 193 | **99%** (628 of 630 statements) |
+| sales unit tests | 201 | **99%** (691 of 693 statements) |
+| integration tests across the seam | 9 | (against the running stack) |
+| system description tests | 13 | |
+
+The 2 statements left in each service open the real HTTP client to the other service (`sales_client`, `personnel_client`): the unit tests replace it with a stub, and the integration tests run it for real (ADR-9).
 
 **Integration tests across the seam**, against the running Compose stack, from the repository root. With `CAN_STOP_SERVICES=1` they also stop each service in turn and check what the other one answers:
 
@@ -148,7 +157,7 @@ The system runs in my Azure for Students subscription, in the resource group `rg
 |---|---|---|
 | Storage account, static website (the UI) | `liglesiasieu2024ui` | germanywestcentral |
 | Container Apps environment | `liglesias-ieu2024-env` | germanywestcentral |
-| Log Analytics workspace (created with the environment, keeps the containers' logs) | `workspace-rgliglesiasieu20249IfX` | germanywestcentral |
+| Log Analytics workspace (created and named by Azure with the environment, so it does not carry the prefix; keeps the containers' logs) | `workspace-rgliglesiasieu20249IfX` | germanywestcentral |
 | Container App | `liglesias-ieu2024-personnel` | germanywestcentral |
 | Container App | `liglesias-ieu2024-sales` | germanywestcentral |
 | User-assigned managed identity for the pipeline | `liglesias-ieu2024-github` | germanywestcentral |
@@ -390,5 +399,9 @@ system.yaml              system description, validated against system.schema.jso
 
 ## Documentation
 
-- `ADR.md`: architecture decisions 1 to 5 (Assignment 1) and 6 onwards (the split, data and migrations, hosting, pipeline)
-- `AI_USAGE.md`: how AI was used, including for the Dockerfiles, the compose file, the workflows and the Azure setup
+- `ADR.md`: architecture decisions 1 to 5 (Assignment 1) and 6 to 10 (the split, data and migrations, serverless hosting on Azure, pipeline and testing, and the separate authentication service not built)
+- `AI_USAGE.md`: how AI was used, row by row, including for the Dockerfiles, the compose file, the workflows and the Azure setup
+
+## AI disclosure
+
+I used Claude (Anthropic) as an assistant throughout this assignment: to discuss design options, draft code, tests, Dockerfiles, the compose file, the CI and CD workflows and the documentation, and to guide the Azure setup. Every decision about the system is mine and is recorded as such in `AI_USAGE.md`, which separates what I decided from what the AI suggested and what I rejected, and explains each file in my own words. I reviewed, ran and tested everything before committing it, checked the deployment on Azure myself, and I can explain every line of the repository.
