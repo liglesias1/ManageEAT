@@ -51,6 +51,7 @@ function roleForm(roles) {
 
 function employeeForms(employees, roles) {
   const roleOptions = roles.map((r) => html`<option value="${r.id}">${r.name}</option>`);
+  const active = employees.filter((e) => e.active);            // only active employees get new shifts
   return html`
     <div class="split">
       <section class="card" id="employee-card">
@@ -70,27 +71,30 @@ function employeeForms(employees, roles) {
         <h2>Record a missed shift</h2>
         <p class="hint">When the clock-in system missed someone's shift. It counts in payroll and the schedule at once.
           Shifts cannot overlap, last more than 16 hours or be on a future day.</p>
-        ${employees.length ? html`<form class="form" id="shift-form">
+        ${active.length ? html`<form class="form" id="shift-form">
           <label>Employee<select name="employee_id" required><option value="">Choose…</option>
-            ${employees.map((e) => html`<option value="${e.id}">${e.name} (${e.role})</option>`)}</select></label>
+            ${active.map((e) => html`<option value="${e.id}">${e.name} (${e.role})</option>`)}</select></label>
           <div class="inline-fields">
             <label>Clocked in<input name="clock_in" type="datetime-local" required></label>
             <label>Clocked out<input name="clock_out" type="datetime-local" required></label>
           </div>
           <button type="submit">Record shift</button>
-        </form>` : html`<p class="muted">Add an employee first.</p>`}
+        </form>` : html`<p class="muted">Add an employee first, or reactivate one.</p>`}
       </section>
     </div>
     <section class="card">
       <h2>Employees</h2>
-      <p class="hint">Someone added by mistake can be deleted while they have no clock-ins; after that they are part of payroll.</p>
+      <p class="hint">Someone added by mistake can be deleted while they have no clock-ins; after that they are part of payroll.
+        Someone who leaves is deactivated: their past shifts and pay stay, and they get no new shifts.</p>
       ${employees.length ? html`<table>
-        <thead><tr><th>Employee</th><th>Role</th><th class="num">Clock-ins</th><th></th></tr></thead>
+        <thead><tr><th>Employee</th><th>Role</th><th>Status</th><th class="num">Clock-ins</th><th></th></tr></thead>
         <tbody>${employees.map((e) => html`
-          <tr><td>${e.name}</td><td class="muted">${e.role}</td><td class="num">${e.clock_ins}</td>
+          <tr class="${e.active ? "" : "muted"}"><td>${e.name}</td><td class="muted">${e.role}</td>
+              <td>${e.active ? "Active" : "Inactive"}</td><td class="num">${e.clock_ins}</td>
               <td><div class="row-actions">
                 <button type="button" class="button" data-edit-employee="${e.id}">Edit</button>
-                <button type="button" class="button danger" data-delete-employee="${e.id}" ${e.clock_ins ? raw("disabled title=\"Has clock-ins, which payroll uses\"") : ""}>Delete</button>
+                <button type="button" class="button" data-active-employee="${e.id}" data-active="${e.active ? "false" : "true"}">${e.active ? "Deactivate" : "Reactivate"}</button>
+                <button type="button" class="button danger" data-delete-employee="${e.id}" ${e.clock_ins ? raw("disabled title=\"Has clock-ins, which payroll uses: deactivate instead\"") : ""}>Delete</button>
               </div></td></tr>`)}
         </tbody>
       </table>` : html`<p class="muted">No employees yet.</p>`}
@@ -152,6 +156,8 @@ function wire(roles, employees) {
       employeeFormEl.scrollIntoView({ behavior: "smooth", block: "center" });
     }));
   }
+  document.querySelectorAll("[data-active-employee]").forEach((button) => button.addEventListener("click", () =>
+    setActive(employees.find((e) => String(e.id) === button.dataset.activeEmployee), button.dataset.active === "true")));
   document.querySelectorAll("[data-delete-employee]").forEach((button) => button.addEventListener("click", () =>
     remove(`/personnel/employees/${button.dataset.deleteEmployee}`,
            employees.find((e) => String(e.id) === button.dataset.deleteEmployee).name)));
@@ -164,6 +170,17 @@ function wire(roles, employees) {
       send: (body) => api("personnel", "/personnel/clock-ins", { method: "POST", body }),
       done: (answer) => { showSuccess(`Shift of ${num(answer.hours, 2)} hours recorded. It is already in payroll.`); load(); },
     });
+  }
+}
+
+/* Deactivates someone who left, or reactivates them; their clock-ins and past pay do not change. */
+async function setActive(person, active) {
+  try {
+    await api("personnel", `/personnel/employees/${person.id}/active`, { method: "PUT", body: { active } });
+    showSuccess(`“${person.name}” ${active ? "reactivated" : "deactivated"}.`);
+    load();
+  } catch (error) {
+    if (!(error instanceof SessionExpired)) document.getElementById("page-flash").innerHTML = piece(notice("error", error.message));
   }
 }
 
