@@ -177,15 +177,18 @@ def employee_problem(employee, role_ids):
     return None
 
 
-def clock_in_problem(entry, employee_ids, overlaps, today):
+def clock_in_problem(entry, employee_ids, overlaps, today, inactive_ids=frozenset()):
     """Why a missed shift cannot be recorded, or None.
 
-    The employee must belong to the restaurant, the shift cannot start on a future day, and it cannot
-    overlap another clock-in of the same person (that would pay the same hours twice). `today` is passed
-    in, not read here, so the rule can be tested with any date.
+    The employee must belong to the restaurant and be active (someone who left gets no new shifts), the
+    shift cannot start on a future day, and it cannot overlap another clock-in of the same person (that
+    would pay the same hours twice). `today` is passed in, not read here, so the rule can be tested with
+    any date.
     """
     if entry.employee_id not in employee_ids:
         return "Employee: choose one of the employees"
+    if entry.employee_id in inactive_ids:
+        return "This employee is deactivated: reactivate them before recording a shift"
     if entry.clock_in.date() > today:
         return "A clock-in cannot be on a future day"
     if overlaps:

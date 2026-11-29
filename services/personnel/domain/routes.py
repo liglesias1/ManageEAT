@@ -19,8 +19,8 @@ from accounts.dependencies import bearer, current_restaurant
 from database import get_db
 from domain import repository, services
 from domain.demand import Demand, sales_client   # the only way personnel gets numbers from sales (ADR-6)
-from domain.schemas import (ClockInIn, ClockInOut, Created, EmployeeIn, EmployeeOut, LaborCostOut, PayrollOut, Problem,
-                            RoleIn, RoleOut)
+from domain.schemas import (ClockInIn, ClockInOut, Created, EmployeeActiveIn, EmployeeActiveOut, EmployeeIn,
+                            EmployeeOut, LaborCostOut, PayrollOut, Problem, RoleIn, RoleOut)
 
 router = APIRouter(prefix="/personnel", tags=["personnel"],
                    responses={401: {"model": Problem, "description": "Missing, invalid or expired token"}})
@@ -28,7 +28,7 @@ NOT_FOUND = {404: {"model": Problem, "description": "Not found in the manager's 
 
 ROLE_HAS_STAFF = "This role still has employees: give them another role before deleting it"
 EMPLOYEE_HAS_CLOCK_INS = ("This employee has clock-ins, which payroll and the schedule are calculated from, "
-                          "so they cannot be deleted")
+                          "so they cannot be deleted: deactivate them instead")
 
 
 def _problem(message):
@@ -90,7 +90,7 @@ def delete_role(role_id: int, conn=Depends(get_db), restaurant_id: int = Depends
 
 @router.get("/employees", response_model=List[EmployeeOut])
 def list_employees(conn=Depends(get_db), restaurant_id: int = Depends(current_restaurant)):
-    """Every employee with their role and how many clock-ins they have."""
+    """Every employee with their role, whether they are active, and how many clock-ins they have (active first)."""
     return repository.get_employees(conn, restaurant_id)
 
 
@@ -127,15 +127,29 @@ def delete_employee(employee_id: int, conn=Depends(get_db), restaurant_id: int =
     return Response(status_code=204)
 
 
+@router.put("/employees/{employee_id}/active", response_model=EmployeeActiveOut, responses=NOT_FOUND)
+def set_employee_active(employee_id: int, change: EmployeeActiveIn, conn=Depends(get_db),
+                        restaurant_id: int = Depends(current_restaurant)):
+    """Deactivates someone who left (or reactivates them). Their clock-ins and past pay stay as they were;
+    while inactive they get no new shifts."""
+    employee = repository.get_employee(conn, restaurant_id, employee_id)
+    if employee is None:
+        raise _not_found("Employee")
+    repository.set_employee_active(conn, restaurant_id, employee_id, change.active)
+    return {"id": employee_id, "name": employee["name"], "active": change.active}
+
+
 # ---------- Clock-ins the clock-in system missed ----------
 
 @router.post("/clock-ins", status_code=201, response_model=ClockInOut)
 def record_clock_in(entry: ClockInIn, conn=Depends(get_db), restaurant_id: int = Depends(current_restaurant)):
     """Records by hand a shift the clock-in system missed. It counts in payroll and the schedule at once."""
-    employee_ids = {e["id"] for e in repository.get_employees(conn, restaurant_id)}
+    staff = repository.get_employees(conn, restaurant_id)
+    employee_ids = {e["id"] for e in staff}
+    inactive_ids = {e["id"] for e in staff if not e["active"]}
     overlaps = entry.employee_id in employee_ids and repository.has_overlapping_clock_in(
         conn, restaurant_id, entry.employee_id, entry.clock_in, entry.clock_out)
-    problem = services.clock_in_problem(entry, employee_ids, overlaps, date.today())
+    problem = services.clock_in_problem(entry, employee_ids, overlaps, date.today(), inactive_ids)
     if problem:
         raise _problem(problem)
     clock_in_id = repository.add_clock_in(conn, restaurant_id, entry.employee_id, entry.clock_in, entry.clock_out)
